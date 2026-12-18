@@ -1,0 +1,31 @@
+modules:
+  bitbucket:mergeCheck:
+    - key: bitbucket-merge-check
+      function: resolver
+      name: Example Merge Check
+      description: A Bitbucket merge check example
+      triggers:
+        - on-code-pushed
+  webtrigger:
+    - key: landfall-bb-bridge
+      function: bb-bridge-handler
+      urlFormat: v2
+      response:
+        type: dynamic
+  function:
+    - key: resolver
+      handler: bitbucket-merge-check.run
+    - key: bb-bridge-handler
+      handler: bridge.handler
+permissions:
+  scopes:
+    - read:repository:bitbucket
+    - read:pullrequest:bitbucket
+    - write:repository:bitbucket
+    - write:pullrequest:bitbucket
+app:
+  runtime:
+    name: nodejs26.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/03e90faf-33a9-4bb8-b418-40bbe190b936

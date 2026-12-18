@@ -1,0 +1,9 @@
+{
+  "type": "module",
+  "dependencies": {
+    "@forge/api": "^8.6.1"
+  },
+  "scripts": {
+    "test": "node --test src/bridge.test.js"
+  }
+}
