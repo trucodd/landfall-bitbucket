@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import api, { assumeTrustedRoute } from '@forge/api';
+import { kvs } from '@forge/kvs';
 
 // The actions supported by the bridge webhook. The "landfall" app sends one
 // of these in the signed JSON payload.
@@ -8,8 +9,12 @@ const SUPPORTED_ACTIONS = ['create-branch', 'delete-branch', 'create-pr-draft', 
 // Header that carries the HMAC-SHA256 signature of the raw request body.
 const SIGNATURE_HEADER = 'x-landfall-signature';
 
-// Environment variable that holds the shared HMAC secret.
+// Environment variable that holds the shared HMAC secret. Used by
+// CLI-configured installs and as a fallback when KVS has no secret.
 const SECRET_ENV_VAR = 'LANDFALL_BRIDGE_SECRET';
+
+// KVS key where the Workspace Settings page stores the shared secret.
+const SECRET_KVS_KEY = 'lf:bb-bridge:secret';
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -356,13 +361,32 @@ export const routeAction = async (action, params, client = api.asApp()) => {
 // Webtrigger handler
 // ---------------------------------------------------------------------------
 
+// Resolves the shared HMAC secret. The Workspace Settings page manages a
+// secret in KVS, which takes precedence; CLI-configured installs that only set
+// the LANDFALL_BRIDGE_SECRET environment variable keep working via the
+// fallback. If KVS is unavailable (e.g. outside the Forge runtime in unit
+// tests) we fall back instead of failing the request. Dependencies are
+// injectable for testing.
+export const resolveBridgeSecret = async ({ kvsClient = kvs, env = process.env } = {}) => {
+  try {
+    const storedSecret = await kvsClient.getSecret(SECRET_KVS_KEY);
+    if (typeof storedSecret === 'string' && storedSecret.length > 0) {
+      return storedSecret;
+    }
+  } catch {
+    // KVS unavailable: fall through to the environment variable.
+  }
+  const envSecret = env[SECRET_ENV_VAR];
+  return typeof envSecret === 'string' && envSecret.length > 0 ? envSecret : undefined;
+};
+
 // Webtrigger entry point. Verifies the HMAC signature, parses the JSON
 // payload, and routes the action to the Bitbucket API. The raw request
 // body is the string in event.body; the signature header is looked up
 // case-insensitively.
 export const handler = async (event) => {
   const body = typeof event?.body === 'string' ? event.body : '';
-  const secret = process.env[SECRET_ENV_VAR];
+  const secret = await resolveBridgeSecret();
   if (!secret) {
     return unauthorizedResponse();
   }

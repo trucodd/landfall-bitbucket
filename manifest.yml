@@ -6,6 +6,13 @@ modules:
       description: A Bitbucket merge check example
       triggers:
         - on-code-pushed
+  bitbucket:workspaceSettingsMenuPage:
+    - key: landfall-bb-settings
+      title: Landfall Bridge
+      resource: bb-settings
+      render: native
+      resolver:
+        function: bb-settings-resolver
   webtrigger:
     - key: landfall-bb-bridge
       function: bb-bridge-handler
@@ -17,12 +24,18 @@ modules:
       handler: bitbucket-merge-check.run
     - key: bb-bridge-handler
       handler: bridge.handler
+    - key: bb-settings-resolver
+      handler: settings.handler
+resources:
+  - key: bb-settings
+    path: src/frontend/settings/index.jsx
 permissions:
   scopes:
     - read:repository:bitbucket
     - read:pullrequest:bitbucket
     - write:repository:bitbucket
     - write:pullrequest:bitbucket
+    - storage:app
 app:
   runtime:
     name: nodejs26.x

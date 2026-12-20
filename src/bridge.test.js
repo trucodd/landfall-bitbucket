@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { handler, verifySignature, routeAction } from './bridge.js';
+import { handler, verifySignature, routeAction, resolveBridgeSecret } from './bridge.js';
 
 const SECRET = 'test-bridge-secret';
 process.env.LANDFALL_BRIDGE_SECRET = SECRET;
@@ -86,6 +86,50 @@ test('verifySignature returns false for missing secret or signature', () => {
   assert.equal(verifySignature(undefined, 'x', 'y'), false);
   assert.equal(verifySignature(SECRET, undefined, 'y'), false);
   assert.equal(verifySignature(SECRET, 'abc', undefined), false);
+});
+
+// ---------------------------------------------------------------------------
+// resolveBridgeSecret: KVS first, environment fallback
+// ---------------------------------------------------------------------------
+
+test('resolveBridgeSecret prefers the KVS secret over the environment', async () => {
+  const readKeys = [];
+  const kvsClient = {
+    getSecret: async (key) => {
+      readKeys.push(key);
+      return 'kvs-secret';
+    }
+  };
+  const secret = await resolveBridgeSecret({ kvsClient, env: { LANDFALL_BRIDGE_SECRET: 'env-secret' } });
+  assert.equal(secret, 'kvs-secret');
+  assert.deepEqual(readKeys, ['lf:bb-bridge:secret']);
+});
+
+test('resolveBridgeSecret falls back to the environment when KVS has no secret', async () => {
+  const kvsClient = { getSecret: async () => undefined };
+  const secret = await resolveBridgeSecret({ kvsClient, env: { LANDFALL_BRIDGE_SECRET: 'env-secret' } });
+  assert.equal(secret, 'env-secret');
+});
+
+test('resolveBridgeSecret treats an empty KVS value as missing', async () => {
+  const kvsClient = { getSecret: async () => '' };
+  const secret = await resolveBridgeSecret({ kvsClient, env: { LANDFALL_BRIDGE_SECRET: 'env-secret' } });
+  assert.equal(secret, 'env-secret');
+});
+
+test('resolveBridgeSecret returns undefined when nothing is configured', async () => {
+  const kvsClient = { getSecret: async () => undefined };
+  assert.equal(await resolveBridgeSecret({ kvsClient, env: {} }), undefined);
+});
+
+test('resolveBridgeSecret falls back to the environment when KVS throws', async () => {
+  const kvsClient = {
+    getSecret: async () => {
+      throw new Error('KVS unavailable');
+    }
+  };
+  const secret = await resolveBridgeSecret({ kvsClient, env: { LANDFALL_BRIDGE_SECRET: 'env-secret' } });
+  assert.equal(secret, 'env-secret');
 });
 
 // ---------------------------------------------------------------------------
