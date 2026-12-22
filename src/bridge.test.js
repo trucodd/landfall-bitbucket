@@ -419,3 +419,149 @@ test('routeAction create-branch surfaces Bitbucket error detail on failure', asy
   assert.match(result.error, /status 403/);
   assert.match(result.error, /You do not have permission to create branches/);
 });
+
+// ---------------------------------------------------------------------------
+// routeAction: get-context
+// ---------------------------------------------------------------------------
+
+// Builds a Bitbucket pull request object shaped like the REST 2.0 response.
+const makePr = (id) => ({
+  id,
+  title: `PR ${id}`,
+  state: 'OPEN',
+  source: { branch: { name: `feature/${id}` } },
+  destination: { branch: { name: 'main' } },
+  links: { html: { href: `https://bitbucket.org/ws/repo/pull-requests/${id}` } },
+  updated_on: '2026-12-01T10:00:00.000000+00:00'
+});
+
+test('routeAction get-context maps repository, branches and pull requests', async () => {
+  const responses = [
+    okResponse({ full_name: 'ws/repo', mainbranch: { name: 'main' }, language: 'javascript', is_private: true }),
+    okResponse({ values: [{ name: 'main' }, { name: 'develop' }, { name: 'feature/x' }] }),
+    okResponse({ values: [makePr(42)] })
+  ];
+  const { client, calls } = createRecordingClient(() => responses.shift());
+
+  const result = await routeAction('get-context', { workspace: 'ws', repo: 'repo' }, client);
+
+  assert.deepEqual(result, {
+    ok: true,
+    repo: 'ws/repo',
+    defaultBranch: 'main',
+    branches: ['main', 'develop', 'feature/x'],
+    branchesTruncated: false,
+    pullRequests: [
+      {
+        id: 42,
+        title: 'PR 42',
+        state: 'OPEN',
+        sourceBranch: 'feature/42',
+        destinationBranch: 'main',
+        url: 'https://bitbucket.org/ws/repo/pull-requests/42',
+        updatedOn: '2026-12-01T10:00:00.000000+00:00'
+      }
+    ],
+    pullRequestsTruncated: false,
+    warnings: []
+  });
+
+  // Strictly read-only: exactly three GETs, no writes.
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((call) => call.method), ['GET', 'GET', 'GET']);
+  assert.equal(calls[0].path, '/2.0/repositories/ws/repo');
+  assert.equal(calls[1].path, '/2.0/repositories/ws/repo/refs/branches?pagelen=100&sort=name');
+  assert.equal(calls[2].path, '/2.0/repositories/ws/repo/pullrequests?state=OPEN&pagelen=50&sort=-updated_on');
+});
+
+test('routeAction get-context caps branches at 100 and pull requests at 25', async () => {
+  const branchPage = (start, count, next) => ({
+    values: Array.from({ length: count }, (_, i) => ({ name: `branch-${start + i}` })),
+    ...(next ? { next } : {})
+  });
+  const prPage = (start, count, next) => ({
+    values: Array.from({ length: count }, (_, i) => makePr(start + i)),
+    ...(next ? { next } : {})
+  });
+  const branchNext = 'https://api.bitbucket.org/2.0/repositories/ws/repo/refs/branches?page=2&pagelen=100&sort=name';
+  const prNext = 'https://api.bitbucket.org/2.0/repositories/ws/repo/pullrequests?page=2&pagelen=50&sort=-updated_on&state=OPEN';
+  const responses = [
+    okResponse({ full_name: 'ws/repo', mainbranch: { name: 'main' } }),
+    // 60 + 60 branches: the second page fills the 100-item cap.
+    okResponse(branchPage(0, 60, branchNext)),
+    okResponse(branchPage(60, 60, 'https://api.bitbucket.org/2.0/repositories/ws/repo/refs/branches?page=3')),
+    // 20 + 20 pull requests: the second page overflows the 25-item cap.
+    okResponse(prPage(0, 20, prNext)),
+    okResponse(prPage(20, 20))
+  ];
+  const { client, calls } = createRecordingClient(() => responses.shift());
+
+  const result = await routeAction('get-context', { workspace: 'ws', repo: 'repo' }, client);
+
+  assert.equal(result.ok, true);
+  assert.equal(result.branches.length, 100);
+  assert.equal(result.branches[0], 'branch-0');
+  assert.equal(result.branches[99], 'branch-99');
+  assert.equal(result.branchesTruncated, true);
+  assert.equal(result.pullRequests.length, 25);
+  assert.equal(result.pullRequests[24].id, 24);
+  assert.equal(result.pullRequestsTruncated, true);
+  // Metadata plus one followed next page for each listing, and no more.
+  assert.equal(calls.length, 5);
+  assert.equal(calls[2].path, '/2.0/repositories/ws/repo/refs/branches?page=2&pagelen=100&sort=name');
+  assert.equal(calls[4].path, '/2.0/repositories/ws/repo/pullrequests?page=2&pagelen=50&sort=-updated_on&state=OPEN');
+});
+
+test('routeAction get-context keeps going when the branch listing fails', async () => {
+  const responses = [
+    okResponse({ full_name: 'ws/repo', mainbranch: { name: 'main' } }),
+    errorResponse(403),
+    okResponse({ values: [makePr(7)] })
+  ];
+  const { client } = createRecordingClient(() => responses.shift());
+
+  const result = await routeAction('get-context', { workspace: 'ws', repo: 'repo' }, client);
+
+  assert.equal(result.ok, true);
+  assert.equal(result.repo, 'ws/repo');
+  assert.equal(result.defaultBranch, 'main');
+  assert.deepEqual(result.branches, []);
+  assert.equal(result.branchesTruncated, false);
+  assert.equal(result.pullRequests.length, 1);
+  assert.equal(result.pullRequestsTruncated, false);
+  assert.deepEqual(result.warnings, ['branches unavailable: status 403']);
+});
+
+test('routeAction get-context fails when the repository cannot be read', async () => {
+  const responses = [{
+    ok: false,
+    status: 404,
+    statusText: 'Not Found',
+    json: async () => ({ error: { message: 'Repository not found' } }),
+    text: async () => JSON.stringify({ error: { message: 'Repository not found' } }),
+    headers: {}
+  }];
+  const { client, calls } = createRecordingClient(() => responses.shift());
+
+  const result = await routeAction('get-context', { workspace: 'ws', repo: 'missing' }, client);
+
+  assert.deepEqual(result, {
+    ok: false,
+    error: 'Failed to read repository context (status 404): Repository not found'
+  });
+  // No branch or pull request request is made after the metadata failure.
+  assert.equal(calls.length, 1);
+});
+
+test('handler returns 401 for an unsigned get-context request', async () => {
+  const body = JSON.stringify({ action: 'get-context', workspace: 'ws', repo: 'repo' });
+  const res = await handler({
+    method: 'POST',
+    path: '/landfall-bb-bridge',
+    headers: {},
+    queryParameters: {},
+    body
+  });
+  assert.equal(res.statusCode, 401);
+  assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'Unauthorized' });
+});

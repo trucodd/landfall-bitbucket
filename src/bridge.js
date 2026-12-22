@@ -4,7 +4,7 @@ import { kvs } from '@forge/kvs';
 
 // The actions supported by the bridge webhook. The "landfall" app sends one
 // of these in the signed JSON payload.
-const SUPPORTED_ACTIONS = ['create-branch', 'delete-branch', 'create-pr-draft', 'decline-pr'];
+const SUPPORTED_ACTIONS = ['create-branch', 'delete-branch', 'create-pr-draft', 'decline-pr', 'get-context'];
 
 // Header that carries the HMAC-SHA256 signature of the raw request body.
 const SIGNATURE_HEADER = 'x-landfall-signature';
@@ -340,6 +340,177 @@ const declinePr = async (params, client) => {
   return { ok: false, error: await failureMessage('decline pull request', res) };
 };
 
+// ---------------------------------------------------------------------------
+// get-context helpers
+// ---------------------------------------------------------------------------
+
+// Bounds for the repository context summary. Landfall feeds this into its
+// context bundle, so the payload must stay small no matter how large the
+// repository is.
+const CONTEXT_BRANCH_LIMIT = 100;
+const CONTEXT_PULL_REQUEST_LIMIT = 25;
+
+// Reads a JSON body from a Bitbucket response without throwing. A malformed
+// or empty body is treated as "no data" so the caller can decide whether that
+// is fatal (repository metadata) or a warning (listings).
+const readJsonBody = async (res) => {
+  try {
+    return res && typeof res.json === 'function' ? await res.json() : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// Extracts just the path and query string from a Bitbucket pagination "next"
+// URL. Requests always go through the Forge Bitbucket client, which targets
+// api.bitbucket.org, so the absolute URL from the response is never forwarded
+// as-is. Relative paths are accepted too for robustness.
+const nextPagePath = (nextUrl) => {
+  if (typeof nextUrl !== 'string' || nextUrl.length === 0) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(nextUrl, 'https://api.bitbucket.org');
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return undefined;
+  }
+};
+
+// Collects a bounded list from a Bitbucket collection endpoint. At most one
+// "next" page is followed, and only while there is still room under the cap,
+// so a huge repository cannot produce an unbounded payload. Returns ok:false
+// with the upstream status when any page request fails; the caller turns that
+// into a warning instead of failing the whole action.
+const collectBoundedList = async ({ client, path, limit, mapItem }) => {
+  const items = [];
+  let pagePath = path;
+  let pagesFetched = 0;
+  let overflow = false;
+  let lastPageHadNext = false;
+
+  while (pagePath && pagesFetched < 2) {
+    const res = await bitbucketRequest(client, pagePath, { method: 'GET' });
+    if (!res || !res.ok) {
+      return { ok: false, status: res ? res.status : undefined };
+    }
+    const data = await readJsonBody(res);
+    const values = data && Array.isArray(data.values) ? data.values : [];
+    for (const value of values) {
+      if (items.length >= limit) {
+        // This page alone has more entries than we are allowed to return.
+        overflow = true;
+        break;
+      }
+      const mapped = mapItem(value);
+      if (mapped !== undefined) {
+        items.push(mapped);
+      }
+    }
+    pagesFetched += 1;
+    const next = data && typeof data.next === 'string' ? data.next : '';
+    lastPageHadNext = next.length > 0;
+    // Only follow "next" while the cap has not been filled.
+    pagePath = !overflow && items.length < limit ? nextPagePath(next) : undefined;
+  }
+
+  return { ok: true, items, truncated: overflow || lastPageHadNext };
+};
+
+// Maps one Bitbucket branch object to just its name. Empty or malformed names
+// are skipped rather than leaking the raw upstream object.
+const mapBranchName = (branch) =>
+  branch && typeof branch.name === 'string' && branch.name.length > 0 ? branch.name : undefined;
+
+// Maps one Bitbucket pull request object to the small subset Landfall needs.
+// Missing fields become empty strings so the response shape stays stable.
+const mapPullRequest = (pr) => {
+  const source = pr && pr.source && pr.source.branch;
+  const destination = pr && pr.destination && pr.destination.branch;
+  const html = pr && pr.links && pr.links.html;
+  return {
+    id: pr ? pr.id : undefined,
+    title: pr && typeof pr.title === 'string' ? pr.title : '',
+    state: pr && typeof pr.state === 'string' ? pr.state : '',
+    sourceBranch: source && typeof source.name === 'string' ? source.name : '',
+    destinationBranch: destination && typeof destination.name === 'string' ? destination.name : '',
+    url: html && typeof html.href === 'string' ? html.href : '',
+    updatedOn: pr && typeof pr.updated_on === 'string' ? pr.updated_on : ''
+  };
+};
+
+// get-context: read-only summary of a repository for Landfall's context
+// bundle. Three GETs are made: repository metadata, branches and open pull
+// requests. Repository metadata is required; branch/PR listing failures
+// degrade to a warning so Landfall can still use the rest of the context.
+const getContext = async (params, client) => {
+  const repoPath = joinPath('/2.0/repositories', params.workspace, params.repo);
+
+  // 1. Repository metadata (required: a wrong repo or a misconfigured bridge
+  // must fail the whole action).
+  const repoRes = await bitbucketRequest(client, repoPath, { method: 'GET' });
+  if (!repoRes || !repoRes.ok) {
+    const error = repoRes
+      ? await failureMessage('read repository context', repoRes)
+      : 'Failed to read repository context (no response)';
+    return { ok: false, error };
+  }
+  const repoData = await readJsonBody(repoRes);
+  if (!repoData || typeof repoData !== 'object') {
+    return { ok: false, error: `Failed to read repository context (status ${repoRes.status})` };
+  }
+
+  // full_name is normally "workspace/repo"; fall back to the request values
+  // when Bitbucket omits it.
+  const repo = typeof repoData.full_name === 'string' && repoData.full_name.length > 0
+    ? repoData.full_name
+    : `${params.workspace}/${params.repo}`;
+  const defaultBranch =
+    repoData.mainbranch && typeof repoData.mainbranch.name === 'string'
+      ? repoData.mainbranch.name
+      : '';
+
+  // 2. Branches, sorted by name and capped at CONTEXT_BRANCH_LIMIT.
+  const branchesResult = await collectBoundedList({
+    client,
+    path: `${repoPath}/refs/branches?pagelen=100&sort=name`,
+    limit: CONTEXT_BRANCH_LIMIT,
+    mapItem: mapBranchName
+  });
+
+  // 3. Open pull requests, newest first and capped at
+  // CONTEXT_PULL_REQUEST_LIMIT.
+  const pullRequestsResult = await collectBoundedList({
+    client,
+    path: `${repoPath}/pullrequests?state=OPEN&pagelen=50&sort=-updated_on`,
+    limit: CONTEXT_PULL_REQUEST_LIMIT,
+    mapItem: mapPullRequest
+  });
+
+  // A failed listing does not fail the action: Landfall treats warnings as
+  // unverified context, so returning the rest with an empty list is safe.
+  const warnings = [];
+  if (!branchesResult.ok) {
+    const status = branchesResult.status !== undefined ? branchesResult.status : 'unknown';
+    warnings.push(`branches unavailable: status ${status}`);
+  }
+  if (!pullRequestsResult.ok) {
+    const status = pullRequestsResult.status !== undefined ? pullRequestsResult.status : 'unknown';
+    warnings.push(`pull requests unavailable: status ${status}`);
+  }
+
+  return {
+    ok: true,
+    repo,
+    defaultBranch,
+    branches: branchesResult.ok ? branchesResult.items : [],
+    branchesTruncated: branchesResult.ok ? branchesResult.truncated : false,
+    pullRequests: pullRequestsResult.ok ? pullRequestsResult.items : [],
+    pullRequestsTruncated: pullRequestsResult.ok ? pullRequestsResult.truncated : false,
+    warnings
+  };
+};
+
 // Routes an action to its implementation using the provided client
 // (defaults to the Forge API). Exported for unit testing.
 export const routeAction = async (action, params, client = api.asApp()) => {
@@ -352,6 +523,8 @@ export const routeAction = async (action, params, client = api.asApp()) => {
       return createPrDraft(params, client);
     case 'decline-pr':
       return declinePr(params, client);
+    case 'get-context':
+      return getContext(params, client);
     default:
       throw new Error(`Unknown action: ${action}`);
   }
